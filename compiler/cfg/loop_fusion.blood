@@ -1,0 +1,554 @@
+/// Fuse a map into a following in-place transform or ordered reduction.
+/// The temporary must be private, and both loops must visit the same indices
+/// in the same order. Prove the full shape before changing ownership or BIR.
+/// This runs after ownership planning and before bounds inference.
+namespace blood.cfg
+
+priv fn fusion_load(op: compiler.BirOp, slot: u32) -> Option<u32> {
+    let .LoadPlace { dst, place } = op else { return .None }
+    if place.root != slot || !place.projections.is_empty() { return .None }
+    .Some(dst)
+}
+
+priv fn fusion_store(op: compiler.BirOp, src: u32) -> Option<u32> {
+    let .StorePlace { place, src: value } = op else { return .None }
+    if value != src || !place.projections.is_empty() { return .None }
+    .Some(place.root)
+}
+
+priv fn fusion_literal(op: compiler.BirOp, value: u64) -> Option<u32> {
+    let .Const { dst, value: .Scalar { scalar: .U64, bits } } = op else { return .None }
+    if bits != value { return .None }
+    .Some(dst)
+}
+
+priv fn fusion_index(place: compiler.BirPlace, indices: Vec<bool>) -> bool {
+    place.projections.len() == 1 && place.projections[0] is .Index { index, .. } && indices[index.to_u64()]
+}
+
+priv fn fusion_jump(b: compiler.BirBlock) -> Option<u64> {
+    let .Jump { target } = b.term else { return .None }
+    .Some(target.to_u64())
+}
+
+priv fn fusion_step(insts: Vec<compiler.BirInst>, i: u64, slot: u32) -> Option<u32> {
+    let r = fusion_load(insts[i].op, slot) ?? return .None
+    fusion_store(insts[i + 1].op, r)
+}
+
+priv fn fusion_zero(insts: Vec<compiler.BirInst>, i: u64) -> Option<u32> {
+    let r = fusion_literal(insts[i].op, 0) ?? return .None
+    fusion_store(insts[i + 1].op, r)
+}
+
+priv fn fusion_len(op: compiler.BirOp, slice: u32) -> Option<u32> {
+    let .SliceLen { dst, place } = op else { return .None }
+    if place.root != slice || !place.projections.is_empty() { return .None }
+    .Some(dst)
+}
+
+priv fn fusion_less(b: compiler.BirBlock, ty: u32, left: u32, right: u32) -> bool {
+    let .Binary { op: .Lt, operand_ty, dst, lhs, rhs } = b.insts[2].op else { return false }
+    operand_ty == ty && lhs == left && rhs == right && b.term is .Branch { cond, .. } && cond == dst
+}
+
+/// Both arms save the shorter length to the same slot. No user calls or intervening writes.
+priv fn fusion_min(f: compiler.BirFunction, ty: u32, a: u32, b: u32) -> Option<(u64, u32)> {
+    let entry = f.blocks[0]
+    if entry.insts.len() != 3 { return .None }
+    let x = fusion_len(entry.insts[0].op, a) ?? return .None
+    let y = fusion_len(entry.insts[1].op, b) ?? return .None
+    if !fusion_less(entry, ty, x, y) { return .None }
+    let .Branch { then_bb, else_bb, .. } = entry.term else { return .None }
+    let yes = f.blocks[then_bb.to_u64()]
+    let other = f.blocks[else_bb.to_u64()]
+    if !other.insts.is_empty() { return .None }
+    let no = f.blocks[fusion_jump(other) ?? return .None]
+    if yes.insts.len() != 2 || no.insts.len() != 2 { return .None }
+    let a_len = fusion_len(yes.insts[0].op, a) ?? return .None
+    let b_len = fusion_len(no.insts[0].op, b) ?? return .None
+    let tmp = fusion_store(yes.insts[1].op, a_len) ?? return .None
+    let join = fusion_jump(yes) ?? return .None
+    if fusion_store(no.insts[1].op, b_len) != .Some(tmp) || fusion_jump(no) != .Some(join) { return .None }
+    .Some((join, tmp))
+}
+
+@derive(Copy)
+priv enum FusionBound {
+    Length { slot: u32 }
+    Fixed { len: u64 }
+}
+
+priv struct FusionLoop {
+    priv header: u64
+    priv cursor: u32
+    priv next: u32
+    priv axes: Option<(u32, u32)> = .None
+    priv prefix: u64 = 0
+    priv body: u64
+    priv exit: u64
+    priv index: u32
+    priv locals: Vec<u32>
+}
+
+/// Prove the zero start, invariant upper bound, unit stride and index binding of a
+/// lowered "for i in 0..n". Follow edges so block numbers and register numbers are immaterial.
+priv fn fusion_range(f: compiler.BirFunction, pre: u64, bound: FusionBound, ty: u32) -> Option<FusionLoop> {
+    let init = f.blocks[pre].insts
+    if init.len() < 6 { return .None }
+    let i = init.len() - 6
+    // Explicit and inferred index types can evaluate the two range endpoints in
+    // opposite orders. Both are pure here. Follow the stores into the loop header.
+    let (zero_at, bound_at) = if fusion_literal(init[i].op, 0) is .Some { (i, i + 2) } else { (i + 2, i) }
+    let start = fusion_zero(init, zero_at) ?? return .None
+    let r = match bound {
+        .Length { slot } => fusion_load(init[bound_at].op, slot)
+        .Fixed { len } => fusion_literal(init[bound_at].op, len)
+    }
+    let limit = fusion_store(init[bound_at + 1].op, r ?? return .None) ?? return .None
+    let cursor = fusion_step(init, i + 4, start) ?? return .None
+    let head = fusion_jump(f.blocks[pre]) ?? return .None
+    let header = f.blocks[head]
+    if header.insts.len() != 3 { return .None }
+    let l = fusion_load(header.insts[0].op, cursor) ?? return .None
+    let r = fusion_load(header.insts[1].op, limit) ?? return .None
+    if !fusion_less(header, ty, l, r) { return .None }
+    let .Branch { then_bb, else_bb, .. } = header.term else { return .None }
+    let step = f.blocks[then_bb.to_u64()]
+    if step.insts.len() != 8 { return .None }
+    let one = fusion_literal(step.insts[0].op, 1) ?? return .None
+    let old = fusion_load(step.insts[1].op, cursor) ?? return .None
+    let .Binary { op, operand_ty, dst, lhs, rhs } = step.insts[2].op else { return .None }
+    if !(op is .IntAddWrap || op is .IntAddChecked || op is .IntAddNoWrap) || lhs != old || rhs != one || operand_ty != ty { return .None }
+    let next = fusion_store(step.insts[3].op, dst) ?? return .None
+    let bound_slot = fusion_step(step.insts, 4, cursor) ?? return .None
+    let index = fusion_step(step.insts, 6, bound_slot) ?? return .None
+    let body = fusion_jump(step) ?? return .None
+    .Some(FusionLoop { header: head, cursor, next, body, exit: else_bb.to_u64(), index, locals: [start, limit, cursor, next, bound_slot, index] })
+}
+
+priv fn fusion_unit(op: compiler.BirOp) -> bool { op is .Const { value: .Unit, .. } }
+
+/// The vector's live range must cover just the two loops. A stack array instead
+/// has a fixed extent, a repeat initializer and no drops. Its length guard stays.
+priv struct FusionBuffer {
+    priv start: u64
+    priv keep: u64
+    priv bound: FusionBound
+    priv index_ty: u32
+    priv width: Option<u32> = .None
+    priv temp: u32
+    priv heap: Option<u32>
+    priv slots: Vec<u32>
+}
+
+priv fn fusion_fixed(types: Vec<compiler.BirTypeNode>, f: compiler.BirFunction) -> Option<FusionBuffer> {
+    if f.params.len() != 1 || !(f.params[0].convention is .Inout) { return .None }
+    let .Array { len, elem } = types[f.params[0].ty.to_u64()] else { return .None }
+    if !(types[elem.to_u64()] is .Scalar) { return .None }
+    let first = f.blocks[0]
+    let .Branch { cond, then_bb, else_bb, .. } = first.term else { return .None }
+    let bad = f.blocks[else_bb.to_u64()]
+    if first.insts.len() != 4 || !bad.insts.is_empty() || !(bad.term is .Trap) { return .None }
+    let .Const { dst: zero, value: .Scalar { bits: 0, .. } } = first.insts[0].op else { return .None }
+    let size = fusion_literal(first.insts[1].op, len.to_u64()) ?? return .None
+    let required = fusion_literal(first.insts[2].op, len.to_u64()) ?? return .None
+    let .Binary { op: .Eq, dst: ok, lhs, rhs, .. } = first.insts[3].op else { return .None }
+    if ok != cond || !((lhs == size && rhs == required) || (lhs == required && rhs == size)) { return .None }
+    let start = then_bb.to_u64()
+    let ops = f.blocks[start].insts
+    if ops.len() != 8 { return .None }
+    let .MakeArrayRepeat { dst, elem_ty, len: extent, elem: fill } = ops[0].op else { return .None }
+    if extent != len || fill != zero || elem_ty != elem { return .None }
+    let temp = fusion_store(ops[1].op, dst) ?? return .None
+    .Some(FusionBuffer {
+        start, keep: 0, bound: .Fixed { len: len.to_u64() }, index_ty: f.reg_types[size.to_u64()],
+        temp, heap: .None, slots: [f.params[0].slot, temp],
+    })
+}
+
+priv fn fusion_latch(f: compiler.BirFunction, lp: FusionLoop, end: u64) -> bool {
+    let .Some(back) = fusion_jump(f.blocks[end]) else { return false }
+    let latch = f.blocks[back]
+    latch.insts.len() == 2 && fusion_step(latch.insts, 0, lp.next) == .Some(lp.cursor) &&
+        fusion_jump(latch) == .Some(lp.header)
+}
+
+/// Both nests visit each index in 0..(len / width) * width exactly once.
+/// Division by zero still traps before either loop. On the other path, row
+/// times width plus column fits in u64 and is strictly below len. Keep the
+/// consumer's checked index expression and use its result in both stages.
+priv fn fusion_offset(ops: Vec<compiler.BirInst>, row: u32, width: u32, col: u32, ty: u32) -> Option<u32> {
+    if ops.len() < 6 { return .None }
+    let y = fusion_load(ops[0].op, row) ?? return .None
+    let w = fusion_load(ops[1].op, width) ?? return .None
+    let .Binary { dst: base, operand_ty, lhs, rhs, op: mul } = ops[2].op else { return .None }
+    if !(mul is .IntMulChecked || mul is .IntMulWrap) || operand_ty != ty || lhs != y || rhs != w { return .None }
+    let x = fusion_load(ops[3].op, col) ?? return .None
+    let .Binary { dst, operand_ty: item_ty, lhs: a, rhs: b, op: add } = ops[4].op else { return .None }
+    if !(add is .IntAddChecked || add is .IntAddWrap) || item_ty != ty || a != base || b != x { return .None }
+    fusion_store(ops[5].op, dst)
+}
+
+/// In two dimensions the inner loop's exit must simply finish the outer
+/// iteration. Any other per-row action could be observable after fusion.
+priv fn fusion_loop(f: compiler.BirFunction, pre: u64, buf: FusionBuffer) -> Option<FusionLoop> {
+    let outer = fusion_range(f, pre, buf.bound, buf.index_ty) ?? return .None
+    let .Some(width) = buf.width else {
+        if !fusion_latch(f, outer, outer.body) { return .None }
+        return .Some(outer)
+    }
+    if f.blocks[outer.body].insts.len() != 6 { return .None }
+    let inner = fusion_range(f, outer.body, .Length { slot: width }, buf.index_ty) ?? return .None
+    if !fusion_latch(f, inner, inner.body) { return .None }
+    let done = f.blocks[inner.exit]
+    if done.insts.len() != 2 { return .None }
+    let .Const { dst: unit, value: .Unit } = done.insts[0].op else { return .None }
+    let tag = fusion_store(done.insts[1].op, unit) ?? return .None
+    let end = fusion_jump(done) ?? return .None
+    let handoff = f.blocks[end].insts
+    if handoff.len() != 2 || !(handoff[0].op is .TakeSlot { slot, .. } && slot == tag) ||
+        !fusion_unit(handoff[1].op) || !fusion_latch(f, outer, end) { return .None }
+    let index = fusion_offset(f.blocks[inner.body].insts, outer.index, width, inner.index, buf.index_ty) ?? return .None
+    for s in inner.locals { outer.locals.push(s) }
+    outer.locals.push(tag)
+    outer.locals.push(index)
+    outer.axes = .Some((outer.index, inner.index))
+    outer.prefix = 6
+    outer.index = index
+    outer.body = inner.body
+    .Some(outer)
+}
+
+priv fn fusion_buffer(types: Vec<compiler.BirTypeNode>, f: compiler.BirFunction) -> Option<FusionBuffer> {
+    let a = f.params[0]
+    if types[a.ty.to_u64()] is .Array { return fusion_fixed(types, f) }
+    let entry = f.blocks[0].insts
+    if entry.is_empty() { return .None }
+    let first = fusion_len(entry[0].op, a.slot) ?? return .None
+    let plane = f.params.len() == 2 && types[f.params[1].ty.to_u64()] is .Scalar { scalar: .U64 }
+    let slices = if plane { 1u64 } else { f.params.len() }
+    let used: Vec<u32> = []
+    for i in 0..slices {
+        let p = f.params[i]
+        let .Slice { elem } = types[p.ty.to_u64()] else { return .None }
+        if !(types[elem.to_u64()] is .Scalar) { return .None }
+        if !(p.convention is .Read) && !(slices == 1 && p.convention is .Inout) { return .None }
+        used.push(p.slot)
+    }
+    let index_ty = f.reg_types[first.to_u64()]
+    // With two immutable inputs only the shorter length is in bounds for both.
+    let (start, length) = if slices == 1 {
+        (0u64, first)
+    } else {
+        let (join, tmp) = fusion_min(f, index_ty, a.slot, f.params[1].slot) ?? return .None
+        used.push(tmp)
+        if f.blocks[join].insts.is_empty() { return .None }
+        let .TakeSlot { dst, slot } = f.blocks[join].insts[0].op else { return .None }
+        if slot != tmp { return .None }
+        (join, dst)
+    }
+    let ops = f.blocks[start].insts
+    let keep = if plane { 6u64 } else { 2u64 }
+    if ops.len() != keep + 11 && ops.len() != keep + 15 { return .None }
+    let n = fusion_store(ops[1].op, length) ?? return .None
+    used.push(n)
+    let width: Option<u32> = .None
+    let bound = if plane {
+        let arg = f.params[1]
+        if arg.ty != index_ty || !(arg.convention is .Read) { return .None }
+        let size = fusion_load(ops[2].op, n) ?? return .None
+        let w = fusion_load(ops[3].op, arg.slot) ?? return .None
+        let .Binary { dst, op: .IntDivChecked, operand_ty, lhs, rhs } = ops[4].op else { return .None }
+        if operand_ty != index_ty || lhs != size || rhs != w { return .None }
+        let rows = fusion_store(ops[5].op, dst) ?? return .None
+        width = .Some(arg.slot)
+        used.push(arg.slot)
+        used.push(rows)
+        rows
+    } else { n }
+    // A filled vector followed by the range setup has 5 + 6 instructions.
+    // A full writable view adds four more. The owner must be fresh in both cases.
+    let count = fusion_load(ops[keep].op, n) ?? return .None
+    let .Const { dst: fill, value: .Scalar { bits: 0, .. } } = ops[keep + 1].op else { return .None }
+    let .BufFilled { dst: buf, count: len, elem_ty, elem } = ops[keep + 2].op else { return .None }
+    if count != len || elem != fill || !(types[elem_ty.to_u64()] is .Scalar) { return .None }
+    let .MakeStruct { dst: vec, fields, .. } = ops[keep + 3].op else { return .None }
+    if fields.len() != 1 || fields[0] != buf { return .None }
+    let owner = fusion_store(ops[keep + 4].op, vec) ?? return .None
+    used.push(owner)
+    if ops.len() == keep + 11 {
+        return .Some(FusionBuffer { start, keep, bound: .Length { slot: bound }, index_ty, width, temp: owner, heap: .Some(owner), slots: used })
+    }
+    let lo = fusion_literal(ops[keep + 5].op, 0) ?? return .None
+    let hi = fusion_load(ops[keep + 6].op, n) ?? return .None
+    let .BufSlice { dst: view_reg, place, writable: true, start: lower, end, elem_ty: item, .. } = ops[keep + 7].op else { return .None }
+    if place.root != owner || place.projections.len() != 1 || !(place.projections[0] is .Field { field_idx: 0, .. }) || item != elem_ty || lower != lo || end != hi { return .None }
+    let temp = fusion_store(ops[keep + 8].op, view_reg) ?? return .None
+    used.push(temp)
+    .Some(FusionBuffer { start, keep, bound: .Length { slot: bound }, index_ty, width, temp, heap: .Some(owner), slots: used })
+}
+
+/// Use a closed list of non-trapping scalar operators. In particular, do not
+/// interleave checked arithmetic, calls, observable effects, or pointer operations.
+priv fn fusion_pure(types: Vec<compiler.BirTypeNode>, op: compiler.BirOp) -> bool {
+    match op {
+        .Const { value: .Scalar, .. } => true
+        // Preserve the individual operations, their widths and reduction order.
+        .Binary { op: .FloatAdd | .FloatSub | .FloatMul, operand_ty, .. } =>
+            types[operand_ty.to_u64()] is .Scalar { scalar: .F32 | .F64 }
+        .Binary { op: kind, .. } => kind is .IntAddWrap || kind is .IntSubWrap || kind is .IntMulWrap ||
+            kind is .BitAnd || kind is .BitOr || kind is .BitXor || kind is .ShrWrap || kind is .ShlWrap ||
+            kind is .RotateLeft || kind is .RotateRight
+        .Unary { op: kind, .. } => kind is .PopCount || kind is .BitNot || kind is .IntNegWrap ||
+            kind is .SwapBytes || kind is .LeadingZeros || kind is .TrailingZeros
+        .Cast { kind: .IntToFloatUnsigned, src_ty, dst_ty, .. } =>
+            types[src_ty.to_u64()] is .Scalar { scalar: .U64 } && types[dst_ty.to_u64()] is .Scalar { scalar: .F32 | .F64 }
+        .Cast { kind, .. } => kind is .IntExtendUnsigned || kind is .IntExtendSigned || kind is .IntTrunc
+        _ => false
+    }
+}
+
+/// Ordinary Vec indexing uses the buffer field of the owner directly. Its
+/// redundant receiver load is removable only if no instruction uses the result.
+priv fn fusion_field(place: compiler.BirPlace, owner: u32) -> bool {
+    place.root == owner && place.projections.len() == 1 && place.projections[0] is .Field { field_idx: 0, .. }
+}
+
+priv fn fusion_receiver(op: compiler.BirOp, buf: FusionBuffer) -> bool {
+    if buf.heap != .Some(buf.temp) { return false }
+    op is .LoadPlace { place, .. } && place.root == buf.temp &&
+        (place.projections.is_empty() || fusion_field(place, buf.temp))
+}
+
+priv struct FusionBody {
+    priv store: u64
+    priv value: u32
+    priv reads: Vec<u32>
+    priv locals: Vec<u32>
+}
+
+/// All scalar values come from the current iteration. The producer has a single
+/// store to temp[i]. The consumer can read temp[i] several times, and ends with
+/// a single update of a scalar accumulator or of the unique input at i.
+priv fn fusion_body(types: Vec<compiler.BirTypeNode>, f: compiler.BirFunction, lp: FusionLoop, buf: FusionBuffer, producing: bool, sum: Option<u32>) -> Option<FusionBody> {
+    let temp = buf.temp
+    let direct = buf.heap == .Some(temp)
+    let ops = f.blocks[lp.body].insts
+    let indices = Vec.filled<bool>(f.reg_types.len(), false)
+    let defined = Vec.filled<bool>(f.reg_types.len(), false)
+    let reads: Vec<u32> = []
+    let locals: Vec<u32> = []
+    let saw_source = false
+    for i in lp.prefix..ops.len() {
+        let op = ops[i].op
+        let uses = compiler.local_operands(op)
+        for r in uses.reads { if !defined[r.to_u64()] { return .None } }
+        if fusion_receiver(op, buf) { continue }
+        if op is .BufSet { place, index, elem, taken: false, .. } {
+            if !direct || !producing || !saw_source || !fusion_field(place, temp) || !indices[index.to_u64()] { return .None }
+            for j in (i + 1)..ops.len() { if !fusion_unit(ops[j].op) { return .None } }
+            return .Some(FusionBody { store: i, value: elem, reads, locals })
+        }
+        if op is .StorePlace { place, src } {
+            // A scalar local is allowed only after its unique definition. Its
+            // slot must be disjoint from both loops' control and storage slots.
+            if producing && place.projections.is_empty() {
+                let slot_ty = f.slots[place.root.to_u64()].ty
+                if !(types[slot_ty.to_u64()] is .Scalar) || locals.contains(place.root) { return .None }
+                locals.push(place.root)
+                continue
+            }
+            for j in (i + 1)..ops.len() { if !fusion_unit(ops[j].op) { return .None } }
+            if producing {
+                if direct || !saw_source || place.root != temp || !fusion_index(place, indices) { return .None }
+            } else {
+                if reads.is_empty() { return .None }
+                if sum is .Some(slot) {
+                    if place.root != slot || !place.projections.is_empty() { return .None }
+                } else if place.root != f.params[0].slot || !fusion_index(place, indices) { return .None }
+            }
+            return .Some(FusionBody { store: i, value: src, reads, locals })
+        }
+        if op is .BufGet { dst, source: .Place { place }, index, take: false, .. } {
+            if !direct || producing || !fusion_field(place, temp) || !indices[index.to_u64()] { return .None }
+            reads.push(dst)
+        } else if op is .LoadPlace { dst, place } {
+            if place.projections.is_empty() {
+                // Axis values can enter arithmetic, but only the proved linear
+                // index is valid for an access to the input or temporary.
+                let axis = lp.axes is .Some((y, x)) && (place.root == y || place.root == x)
+                if place.root == lp.index { indices[dst.to_u64()] = true }
+                else if axis { defined[dst.to_u64()] = true }
+                else if producing {
+                    if !locals.contains(place.root) { return .None }
+                } else if sum != .Some(place.root) { return .None }
+            } else {
+                if !fusion_index(place, indices) { return .None }
+                if producing {
+                    if place.root != f.params[0].slot && !(buf.width is .None && f.params.len() == 2 && place.root == f.params[1].slot) { return .None }
+                    saw_source = true
+                } else {
+                    if direct || place.root != temp { return .None }
+                    reads.push(dst)
+                }
+            }
+        } else if !fusion_pure(types, op) { return .None }
+        for r in uses.defs { defined[r.to_u64()] = true }
+    }
+    .None
+}
+
+priv struct FusionPlan {
+    priv buffer: FusionBuffer
+    priv producer: FusionLoop
+    priv consumer: FusionLoop
+    priv output: FusionBody
+    priv reads: Vec<u32>
+}
+
+/// No instructions between loops except the loop-unit handoff, initialization
+/// of the optional accumulator, and range setup. Check the return path for escapes.
+priv fn fusion_plan(types: Vec<compiler.BirTypeNode>, f: compiler.BirFunction) -> Option<FusionPlan> {
+    if f.params.is_empty() || f.params.len() > 2 || f.blocks.is_empty() || f.budget is .Some ||
+        f.uses_arena || f.fails is .Some || f.counted is .None || !f.needs.is_empty() ||
+        !f.wired.is_empty() || !f.call_muts.is_empty() || !f.call_caps.is_empty() { return .None }
+    let buf = fusion_buffer(types, f) ?? return .None
+    let producer = fusion_loop(f, buf.start, buf) ?? return .None
+    let output = fusion_body(types, f, producer, buf, true, .None) ?? return .None
+    let bridge = f.blocks[producer.exit]
+    if bridge.insts.len() != 2 { return .None }
+    let .Const { dst: unit, value: .Unit } = bridge.insts[0].op else { return .None }
+    let tag = fusion_store(bridge.insts[1].op, unit) ?? return .None
+    let second = fusion_jump(bridge) ?? return .None
+    let init = f.blocks[second].insts
+    if init.is_empty() || !(init[0].op is .TakeSlot { slot: taken, .. } && taken == tag) { return .None }
+    let used = buf.slots.clone()
+    used.push(tag)
+    let sum: Option<u32> = if f.params[0].convention is .Inout {
+        if init.len() != 7 || !(types[f.return_type.to_u64()] is .Unit) { return .None }
+        .None
+    } else {
+        if init.len() != 9 || !(types[f.return_type.to_u64()] is .Scalar) { return .None }
+        let .Const { dst, value: .Scalar, .. } = init[1].op else { return .None }
+        let total = fusion_store(init[2].op, dst) ?? return .None
+        used.push(total)
+        .Some(total)
+    }
+    let consumer = fusion_loop(f, second, buf) ?? return .None
+    let input = fusion_body(types, f, consumer, buf, false, sum) ?? return .None
+    let tail = f.blocks[consumer.exit]
+    let drops = if buf.heap is .Some(owner) {
+        let count = if owner == buf.temp { 1u64 } else { 2u64 }
+        if tail.insts.len() != count + 2 || !(tail.insts[0].op is .DropSlot { slot, .. } && slot == buf.temp) ||
+            !(tail.insts[count - 1].op is .DropSlot { slot: last, .. } && last == owner) { return .None }
+        count
+    } else { 0u64 }
+    if tail.insts.len() != drops + 2 { return .None }
+    let .Const { dst: empty, value: .Unit } = tail.insts[drops].op else { return .None }
+    let end_slot = fusion_store(tail.insts[drops + 1].op, empty) ?? return .None
+    used.push(end_slot)
+    let ret = f.blocks[fusion_jump(tail) ?? return .None]
+    if ret.insts.is_empty() { return .None }
+    let .TakeSlot { slot: final_tag, dst: done } = ret.insts[0].op else { return .None }
+    if final_tag != end_slot { return .None }
+    let .Return { value, .. } = ret.term else { return .None }
+    if sum is .Some(total) {
+        if ret.insts.len() != 2 || fusion_load(ret.insts[1].op, total) != .Some(value) { return .None }
+    } else if ret.insts.len() != 1 || done != value { return .None }
+    for s in output.locals { used.push(s) }
+    for s in producer.locals { used.push(s) }
+    for s in consumer.locals { used.push(s) }
+    // Neither loop may overwrite the bound, the other loop's state or the
+    // accumulator. Single-definition producer locals also need distinct slots.
+    for i in 0..used.len() {
+        for j in 0..i { if used[j] == used[i] { return .None } }
+    }
+    .Some(FusionPlan { buffer: buf, producer, consumer, output, reads: input.reads })
+}
+
+/// Move the producer expression to the top of the second body. All same-index
+/// reads now use its one result. Rewrite execution and ownership IDs together.
+priv fn fuse_elementwise_loops(types: Vec<compiler.BirTypeNode>, move f: compiler.BirFunction) -> compiler.BirFunction {
+    let .Some(p) = fusion_plan(types, f) else { return f }
+    let .Some(own) = std.mem.replace<Option<compiler.FnOwnership>>(mut f.counted, .None) else { return f }
+    let regs: Vec<u32> = [i.to_u32() for i in 0..f.reg_types.len()]
+    let slots: Vec<u32> = [i.to_u32() for i in 0..f.slots.len()]
+    slots[p.producer.index.to_u64()] = p.consumer.index
+    if p.producer.axes is .Some((py, px)) && p.consumer.axes is .Some((cy, cx)) {
+        slots[py.to_u64()] = cy
+        slots[px.to_u64()] = cx
+    }
+    let maps = compiler.BirIdMap { regs, slots, types: [], defs: [] }
+    let src = p.producer.body
+    let dst = p.consumer.body
+    let body: Vec<compiler.BirInst> = []
+    let counts: Vec<compiler.InstOwnership> = []
+    // Forward single-definition scalar locals as registers. The original
+    // producer's slots (including their per-block initialization state) die.
+    let defs = Vec.filled<u32>(f.slots.len(), std.u32.MAX)
+    // For a rectangular pass, the one surviving (row, column) address
+    // computation must run before either scalar expression.
+    for i in 0..p.consumer.prefix {
+        body.push(f.blocks[dst].insts[i].clone())
+        counts.push(own.blocks[dst].insts[i].clone())
+    }
+    for i in p.producer.prefix..p.output.store {
+        if fusion_receiver(f.blocks[src].insts[i].op, p.buffer) { continue }
+        let inst = f.blocks[src].insts[i].clone()
+        if inst.op is .StorePlace { place, src: value } {
+            defs[place.root.to_u64()] = maps.regs[value.to_u64()]
+            continue
+        }
+        if inst.op is .LoadPlace { place, dst: local } && p.output.locals.contains(place.root) {
+            maps.regs[local.to_u64()] = defs[place.root.to_u64()]
+            continue
+        }
+        compiler.BirIds.map_ids_mut(mut inst.op, maps)
+        compiler.BirIds.map_ids_mut(mut inst.ownership, maps)
+        body.push(move inst)
+        counts.push(ls_no_rc())
+    }
+    let result = maps.regs[p.output.value.to_u64()]
+    for r in p.reads { maps.regs[r.to_u64()] = result }
+    for i in p.consumer.prefix..f.blocks[dst].insts.len() {
+        let inst = f.blocks[dst].insts[i].clone()
+        if inst.op is .BufGet { continue }
+        if inst.op is .LoadPlace { place, .. } && place.root == p.buffer.temp { continue }
+        compiler.BirIds.map_ids_mut(mut inst.op, maps)
+        compiler.BirIds.map_ids_mut(mut inst.ownership, maps)
+        body.push(move inst)
+        counts.push(own.blocks[dst].insts[i].clone())
+    }
+    f.blocks[dst].insts = body
+    own.blocks[dst].insts = counts
+    let start = p.buffer.start
+    f.blocks[start].insts.truncate(p.buffer.keep)
+    own.blocks[start].insts.truncate(p.buffer.keep)
+    f.blocks[start].term = .Jump { target: p.producer.exit.to_u32() }
+    let dead = p.producer.locals.clone()
+    for slot in p.output.locals { dead.push(slot) }
+    dead.push(p.buffer.temp)
+    if p.buffer.heap is .Some(owner) {
+        if owner != p.buffer.temp { dead.push(owner) }
+        let end = p.consumer.exit
+        let len = f.blocks[end].insts.len()
+        f.blocks[end].insts = [f.blocks[end].insts[i].clone() for i in (len - 2)..len]
+        own.blocks[end].insts = [own.blocks[end].insts[i].clone() for i in (len - 2)..len]
+    }
+    for block in mut own.blocks {
+        for slot in dead { block.entry[slot.to_u64()] = .Uninit }
+    }
+    f.counted = .Some(move own)
+    // Skip the first loop entirely. Keep the original bound computation,
+    // any width check and the surviving loop's control and return paths.
+    let reach = ls_reach(f, 0, .None)
+    let order: Vec<u32> = []
+    let mapped = Vec.filled<u32>(reach.len(), std.u32.MAX)
+    for i in 0..reach.len() {
+        if !reach[i] { continue }
+        mapped[i] = order.len().to_u32()
+        order.push(i.to_u32())
+    }
+    remap_bir_blocks(move f, order, mapped)
+}
