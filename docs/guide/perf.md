@@ -41,6 +41,7 @@ pub fn bench_sum(mut b: std.perf.Bencher) -> u64 {
 ## Budgets and overflow
 
 - `@budget(max_steps: .., max_heap_allocs: .., max_buffer_copies: ..)`: error in `const`, runtime trap (`step_budget_exceeded`, `heap_budget_exceeded`, `buffer_copy_budget_exceeded`) in `fn`. The trap lands on the allocation or copy that broke it. Budgets stop inlining; put them on a private test wrapper.
+- Heap budgets and `std.perf.heap_allocs()` count allocations that actually run. When two loops use a private vector in the same order, the compiler can pass each value directly to the second loop. The eliminated vector costs the caller no heap allocation. Loop fusion skips a function with its own `@budget`.
 - `@overflow(wrap)` per function: `+`, `-`, `*`, unary `-` wrap, shifts mask counts; `MIN / -1` and `MIN % -1` still trap. `@overflow(trap)` is the default.
 
 ## Hints, SIMD, layout
