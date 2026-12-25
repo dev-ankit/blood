@@ -1,0 +1,295 @@
+/// Exercise fusion through source checking, ownership planning, BIR verification
+/// and execution. Count scratch buffers so a missed optimization cannot pass on output alone.
+namespace blood.check
+
+priv const FUSION_VEC: str = """
+namespace std
+pub fn std.buf.filled<T>(n: u64, move x: T) -> buf<T> = @intrinsic("buf_filled")
+pub fn std.buf.slice_mut<T>(mut b: buf<T>, start: u64, end: u64) -> [T] = @intrinsic("buf_slice_mut")
+pub fn std.Vec.filled<T>(n: u64, move x: T) -> std.Vec<T> { std.Vec<T> { items: std.buf.filled<T>(n, move x) } }
+pub fn std.perf.heap_allocs() -> u64 = @intrinsic("heap_allocs")
+pub fn std.f32.to_bits(x: f32) -> u32 = @intrinsic("bitcast")
+"""
+
+priv fn fusion_link(source: str, buffers: u64) -> compiler.BirModule fails { blood.drive.CloseFault, NotFound, blood.Unsupported, blood.Rejected, blood.eval.Gap } {
+    let files: Vec<(str, str)> = [("vec.blood", OSL_STD), ("filled.blood", FUSION_VEC), ("rt.blood", OSL_RT)]
+    let m = check_k2_link(files, "namespace fusion\n$source", "fusion.entry")?
+    let count = 0u64
+    for item in m.functions {
+        for b in item.function.blocks {
+            for inst in b.insts {
+                if inst.op is .BufFilled { count += 1 }
+            }
+        }
+    }
+    assert count == buffers
+    m
+}
+
+priv fn fusion_program(source: str, buffers: u64) -> u64 fails { blood.drive.CloseFault, NotFound, blood.Unsupported, blood.Rejected, blood.eval.Gap, blood.eval.Trap } {
+    let m = fusion_link(source, buffers)?
+    let heap = blood.eval.heap_new()
+    let val = blood.eval.run(m, m.entry, [], mut heap, blood.eval.Budget { max_steps: 1000000 })?
+    blood.eval.eval_bits(val)?
+}
+
+priv fn fusion_traps(source: str, expected: compiler.BirTrapKind) -> bool fails { blood.drive.CloseFault, NotFound, blood.Unsupported, blood.Rejected, blood.eval.Gap } {
+    let m = fusion_link(source, 1)?
+    let heap = blood.eval.heap_new()
+    try {
+        let _ = blood.eval.run(m, m.entry, [], mut heap, blood.eval.Budget { max_steps: 200000 })?
+        false
+    } catch {
+        blood.eval.Trap { kind, .. } => kind == expected
+        blood.eval.Gap { .. } => false
+    }
+}
+
+test "loop fusion forwards repeated reads and uses the shorter of two slices" {
+    let source = """
+@overflow(wrap)
+priv fn combine(a: [u64], b: [u64]) -> u64 {
+    let n = if a.len < b.len { a.len } else { b.len }
+    let tmp = std.Vec.filled<u64>(n, 0)
+    let v = tmp.items.slice_mut(0, n)
+    for i in 0..n {
+        let x = a[i] ^ b[i]
+        v[i] = x + 1
+    }
+    let sum = 7u64
+    for j in 0..n { sum += v[j] * v[j] }
+    sum
+}
+pub fn entry() -> u64 {
+    let a: [u64; 3] = [1, 5, 3]
+    let b: [u64; 2] = [2, 4]
+    combine(a[0..3], b[0..2]) + combine(b[0..2], a[0..3]) + combine(a[0..0], b[0..2])
+}
+"""
+    assert fusion_program(source, 0)? == 61
+}
+
+/// Each variant changes one index without loading any extra slots. This
+/// isolates the index checks from the whitelist of allowed scalar loads.
+priv fn fusion_pairs(write: str, read: str) -> str {
+    """
+@overflow(wrap)
+priv fn transform(mut a: [u64]) {
+    let n = a.len
+    let tmp = std.Vec.filled<u64>(n, 0)
+    for i in 0..n { $write }
+    for j in 0..n { $read }
+}
+pub fn entry() -> u64 {
+    let a: [u64; 4] = [2, 3, 4, 5]
+    transform(mut a[0..4])
+    a[0] * 1000 + a[1] * 100 + a[2] * 10 + a[3]
+}
+"""
+}
+
+test "loop fusion requires matching input, temporary and output indices" {
+    let write = "tmp[i] = a[i] + 1"
+    let read = "a[j] = tmp[j]"
+    assert fusion_program(fusion_pairs(write, read), 0)? == 3456
+    assert fusion_program(fusion_pairs(write, "a[j] = tmp[j ^ 1u64]"), 1)? == 4365
+    assert fusion_program(fusion_pairs(write, "a[j ^ 1u64] = tmp[j]"), 1)? == 4365
+    assert fusion_program(fusion_pairs("tmp[i ^ 1u64] = a[i] + 1", read), 1)? == 4365
+    assert fusion_program(fusion_pairs("tmp[i] = a[i ^ 1u64] + 1", read), 1)? == 4365
+}
+
+test "loop fusion retains the snapshot for reversed reads" {
+    let source = """
+@overflow(wrap)
+priv fn transform(mut a: [u64]) {
+    let n = a.len
+    let tmp = std.Vec.filled<u64>(n, 0)
+    for i in 0..n { tmp[i] = a[i] + 1 }
+    for j in 0..n { a[j] = tmp[n - 1 - j] }
+}
+pub fn entry() -> u64 {
+    let a: [u64; 3] = [2, 3, 4]
+    transform(mut a[0..3])
+    a[0] * 100 + a[1] * 10 + a[2]
+}
+"""
+    assert fusion_program(source, 1)? == 543
+}
+
+test "loop fusion preserves f32 rounding between multiply and subtract" {
+    // (1 - 2^-23) * (1 + 2^-23) rounds to 1 in f32. Contracting the
+    // subtraction into the multiply would leave a nonzero residual.
+    let source = """
+priv fn transform(mut a: [f32]) {
+    let n = a.len
+    let tmp = std.Vec.filled<f32>(n, 0.0)
+    for i in 0..n { tmp[i] = a[i] * 1.00000011920928955078125f32 }
+    for j in 0..n { a[j] = tmp[j] - 1.0f32 }
+}
+pub fn entry() -> u64 {
+    let a: [f32; 2] = [0.99999988079071044921875f32, 0.0]
+    transform(mut a[0..2])
+    if a[0].to_bits() == 0u32 && a[1] == -1.0f32 { 1u64 } else { 0u64 }
+}
+"""
+    assert fusion_program(source, 0)? == 1
+}
+
+test "loop fusion keeps the original order of floating-point reductions" {
+    let source = """
+priv fn sum(a: [f64]) -> f64 {
+    let n = a.len
+    let tmp = std.Vec.filled<f64>(n, 0.0)
+    for i in 0..n { tmp[i] = a[i] * 2.0f64 }
+    let total = 0.0f64
+    for j in 0..n { total += tmp[j] }
+    total
+}
+pub fn entry() -> u64 {
+    let a: [f64; 4] = [1.0e20, 1.0, -1.0e20, 2.0]
+    if sum(a[0..4]) == 4.0f64 { 1u64 } else { 0u64 }
+}
+"""
+    assert fusion_program(source, 0)? == 1
+}
+
+test "loop fusion preserves unwritten elements and skips checked arithmetic" {
+    let source = """
+priv fn partial(a: [u64]) -> u64 {
+    let n = a.len
+    let tmp = std.Vec.filled<u64>(n, 0)
+    for i in 0..(n / 2) { tmp[i] = a[i] ^ 1u64 }
+    let total = 0u64
+    for j in 0..n { total = total | tmp[j] }
+    total
+}
+priv fn checked(a: [u64]) -> u64 {
+    let n = a.len
+    let tmp = std.Vec.filled<u64>(n, 0)
+    for i in 0..n { tmp[i] = a[i] + 1u64 }
+    let total = 0u64
+    for j in 0..n { total = total | tmp[j] }
+    total
+}
+pub fn entry() -> u64 {
+    let a: [u64; 3] = [2, 3, 4]
+    partial(a[0..3]) * 10 + checked(a[0..3])
+}
+"""
+    assert fusion_program(source, 2)? == 37
+}
+
+test "loop fusion leaves checked overflow in the producer and consumer" {
+    let input = "pub fn entry() -> u64 { let a: [u64; 2] = [1, 18446744073709551615]; transform(mut a[0..2]); a[0] }"
+    let producer = """
+priv fn transform(mut a: [u64]) {
+    let n = a.len
+    let tmp = std.Vec.filled<u64>(n, 0)
+    for i in 0..n { tmp[i] = a[i] + 1 }
+    for j in 0..n { a[j] = tmp[j] }
+}
+$input
+"""
+    let consumer = """
+priv fn transform(mut a: [u64]) {
+    let n = a.len
+    let tmp = std.Vec.filled<u64>(n, 0)
+    for i in 0..n { tmp[i] = a[i] ^ 0u64 }
+    for j in 0..n { a[j] = tmp[j] + 1 }
+}
+$input
+"""
+    assert fusion_traps(producer, .IntegerOverflow)?
+    assert fusion_traps(consumer, .IntegerOverflow)?
+}
+
+test "loop fusion preserves observed allocations and escaping buffers" {
+    let observed = """
+priv fn observe(a: [u64]) -> u64 {
+    let n = a.len
+    let tmp = std.Vec.filled<u64>(n, 0)
+    for i in 0..n { tmp[i] = a[i] ^ std.perf.heap_allocs() }
+    let total = 0u64
+    for j in 0..n { total = total ^ tmp[j] }
+    total
+}
+pub fn entry() -> u64 {
+    let a: [u64; 2] = [1, 3]
+    observe(a[0..2])
+}
+"""
+    let escape = """
+priv fn snapshot(mut a: [u64]) -> std.Vec<u64> {
+    let n = a.len
+    let tmp = std.Vec.filled<u64>(n, 0)
+    for i in 0..n { tmp[i] = a[i] ^ 1u64 }
+    for j in 0..n { a[j] = tmp[j] ^ 2u64 }
+    tmp
+}
+pub fn entry() -> u64 {
+    let a: [u64; 2] = [1, 3]
+    let saved = snapshot(mut a[0..2])
+    a[0] + saved[1]
+}
+"""
+    assert fusion_program(observed, 1)? == 2
+    assert fusion_program(escape, 1)? == 4
+}
+
+test "loop fusion respects a direct budget and removes the charge in a budgeted caller" {
+    let squares = """
+@overflow(wrap)
+priv fn squares(a: [u64]) -> u64 {
+    let n = a.len
+    let tmp = std.Vec.filled<u64>(n, 0)
+    for i in 0..n { tmp[i] = a[i] * a[i] }
+    let sum = 0u64
+    for j in 0..n { sum += tmp[j] }
+    sum
+}
+"""
+    let entry = "pub fn entry() -> u64 { let a: [u64; 2] = [3, 4]; squares(a[0..2]) }"
+    let budget = "@budget(max_heap_allocs: 0)"
+    assert fusion_traps("$budget\n$squares\n$entry", .HeapBudgetExceeded)?
+    assert fusion_program("$squares\n$budget\n$entry", 0)? == 25
+}
+
+/// The reference has the very same two loops. Its explicit budget keeps
+/// the temporary, so the test also checks that only one buffer survives.
+test "loop fusion agrees with unfused code over varying lengths and wrapping values" {
+    let body = """
+(a: [u64]) -> u64 {
+    let n = a.len
+    let tmp = std.Vec.filled<u64>(n, 0)
+    for i in 0..n {
+        let x = a[i] ^ i
+        let y = x * x + 17
+        tmp[i] = y ^ x
+    }
+    let sum = 5u64
+    for j in 0..n { sum = sum * 3 + (tmp[j] ^ (tmp[j] >> 7)) }
+    sum
+}
+"""
+    let source = """
+@overflow(wrap)
+priv fn optimized$body
+@budget(max_heap_allocs: 8)
+@overflow(wrap)
+priv fn original$body
+@overflow(wrap)
+pub fn entry() -> u64 {
+    let a: [u64; 32] = [0; 32]
+    let state = 12345u64
+    for n in 0..33 {
+        for i in 0..n {
+            state = state * 6364136223846793005u64 + 1
+            a[i] = state
+        }
+        if optimized(a[0..n]) != original(a[0..n]) { return n }
+    }
+    33u64
+}
+"""
+    assert fusion_program(source, 1)? == 33
+}

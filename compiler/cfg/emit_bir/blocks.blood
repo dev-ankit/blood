@@ -414,5 +414,6 @@ priv fn emit_bir_core(env: WriteEnv, g: Cfg, plan: Plan) -> compiler.BirFunction
         call_muts: write_call_muts(env, g),
         counted: Option.Some(compiler.FnOwnership { regs: reg_flags, slots: slot_flags, blocks: counts }),
     }
-    cold_trap_tails_last(hoist_loop_guards(env.module.types, lower_str_eq_switches(env.module.types, fold_identity_tag_switches(env.module, move function))))
+    let fused = fuse_elementwise_loops(env.module.types, move function)
+    cold_trap_tails_last(hoist_loop_guards(env.module.types, lower_str_eq_switches(env.module.types, fold_identity_tag_switches(env.module, move fused))))
 }
